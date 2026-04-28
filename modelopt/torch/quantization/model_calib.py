@@ -840,13 +840,21 @@ def apply_pre_quant_scale_and_smooth(
 
 
 @torch.no_grad()
-def smoothquant(model: nn.Module, forward_loop: ForwardLoop | None = None, alpha=1.0):
+def smoothquant(
+    model: nn.Module,
+    forward_loop: ForwardLoop | None = None,
+    alpha=1.0,
+    per_token_activation: bool = False,
+):
     """Smooth-Quant variant with per-channel weight scaling.
 
     Args:
         model: Model to be calibrated.
         forward_loop: A callable which takes the model as argument and
             forwards calibration data through the model.
+        per_token_activation: If True, configure input_quantizer for per-token
+            dynamic activation after smoothing (paper O3). Otherwise default
+            to per-tensor static activation.
 
     See :class:`SmoothQuantCalibConfig <modelopt.torch.quantization.config.SmoothQuantCalibConfig>` for
     details on the remaining arguments.
@@ -888,12 +896,23 @@ def smoothquant(model: nn.Module, forward_loop: ForwardLoop | None = None, alpha
 
         scale_a = (weight_scale.pow(1 - alpha) / act_amax.pow(alpha)).squeeze()
 
-        # Now that activation per-channel amax have been collected, use per-tensor quantization for activation
-        # TODO: make this a buffer after we support only heterogeneous checkpointing for MCore
+        # Stash per-channel act_amax for apply_pre_quant_scale_and_smooth's amax recomputation.
         module.input_quantizer._amax_for_smoothing = act_amax.cpu()
         module.input_quantizer.reset_amax()
         module.input_quantizer.axis = None
-        module.input_quantizer.amax = act_amax.amax().to(dtype=dtype, device=device)
+
+        if per_token_activation:
+            # Paper SmoothQuant O3: per-token dynamic activation. Switch the quantizer
+            # to dynamic mode; runtime will compute amax per token from each input.
+            # Leave amax unset — apply_pre_quant_scale_and_smooth's recomputation is
+            # gated on `amax is not None` and is skipped for dynamic.
+            module.input_quantizer.block_sizes = {-1: None, "type": "dynamic"}
+            module.input_quantizer._dynamic = True
+        else:
+            # Default modelopt behavior: per-tensor static activation (paper O1-ish).
+            # TODO: make this a buffer after we support only heterogeneous
+            # checkpointing for MCore
+            module.input_quantizer.amax = act_amax.amax().to(dtype=dtype, device=device)
 
         # Some channel could have 0 amax which causes scale_a to overflow. Explicitly mask them out here
         epsilon = 1.0 / (1 << 31)

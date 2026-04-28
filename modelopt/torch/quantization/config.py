@@ -1199,6 +1199,18 @@ class SmoothQuantCalibConfig(QuantizeAlgorithmConfig):
         ),
     )
 
+    per_token_activation: bool = ModeloptField(
+        default=False,
+        title="Use per-token dynamic activation quantization (paper SmoothQuant O3).",
+        description=(
+            "If True, after smoothing scale is folded, the input_quantizer is configured "
+            "for per-token dynamic quantization (block_sizes={-1: None, 'type': 'dynamic'}) "
+            "instead of the default per-tensor static activation. This matches the "
+            "SmoothQuant paper's strongest O3 setting (per-channel weight + per-token "
+            "activation) at the cost of inference speed."
+        ),
+    )
+
 
 class AWQLiteCalibConfig(QuantizeAlgorithmConfig):
     """The config for ``awq_lite`` (AWQ lite) algorithm.
