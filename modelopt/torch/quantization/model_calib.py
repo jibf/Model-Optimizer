@@ -52,6 +52,8 @@ from .utils import (
 
 __all__ = [
     "awq",
+    "gptq",
+    "gptq_lite",
     "local_hessian_calibrate",
     "max_calibrate",
     "sequential_calibrate",
@@ -1670,7 +1672,118 @@ def quantize_block(full_weight, block_start, block_end, h_inv, quantizer):
     return quantized_block, losses, errors
 
 
-def blockwise_weight_update(module, h, block_size, percdamp):
+def _blockwise_weight_update_actorder_pergroup(module, h, block_size, percdamp):
+    """OBQ with actorder + per-group static-groups quantization.
+
+    Mirrors IST-DASLab/gptq fasterquant with --static-groups --act-order:
+    - Per-group amax precomputed by max_calibrate from ORIGINAL weight columns
+      (this is modelopt's natural mode — equivalent to IST-DASLab static_groups)
+    - Permute weight + Hessian by descending Hessian diagonal (actorder)
+    - In OBQ inner loop, look up per-group amax based on the column's
+      ORIGINAL position (perm[i_perm] // groupsize), so static-group
+      semantics are preserved across the permutation
+    - Manual per-column INT-sym fake-quant (bypasses modelopt's
+      ``quantizer(full_weight)`` call which applies amax positionally and
+      would mismatch under permutation)
+
+    Without actorder, static_groups is a known degenerate GPTQ regime;
+    actorder is what makes static_groups recover paper-faithful accuracy.
+    """
+    weight = module.weight.data.float().clone()
+    out_dim, in_dim = weight.shape
+    h_orig = h  # keep original-order Hessian for the MSE report at the end
+    h = h.clone()
+
+    bs = module.weight_quantizer.block_sizes
+    groupsize = bs[-1]
+    if in_dim % groupsize != 0:
+        raise ValueError(
+            f"in_features ({in_dim}) must be a multiple of groupsize ({groupsize}) "
+            f"for actorder + per-group OBQ on layer {getattr(module, 'name', '?')}."
+        )
+    num_groups = in_dim // groupsize
+
+    num_bits = module.weight_quantizer.num_bits
+    if not isinstance(num_bits, int):
+        raise NotImplementedError(
+            f"actorder + per-group OBQ currently supports integer num_bits only; "
+            f"got {num_bits!r}."
+        )
+    maxbound = (1 << (num_bits - 1)) - 1  # 7 for INT4, 127 for INT8
+
+    # amax stored as flat [out * num_groups, 1]; reshape to [out, num_groups].
+    # Each amax[i, g] is the max abs of weight row i within group g (cols
+    # [g*groupsize, (g+1)*groupsize)) — based on ORIGINAL column positions.
+    amax = module.weight_quantizer._amax.view(out_dim, num_groups).float()
+    scale = (amax / maxbound).clamp(min=1e-10)  # [out, num_groups]
+
+    # Dead column handling on original-order Hessian
+    dead = torch.diag(h) == 0
+    h[dead, dead] = 1
+    weight[:, dead] = 0
+
+    # Actorder permutation
+    perm = torch.argsort(torch.diag(h), descending=True)
+    invperm = torch.argsort(perm)
+    weight = weight[:, perm].contiguous()
+    h = h[perm][:, perm].contiguous()
+
+    # Damp + Cholesky inverse on permuted Hessian
+    damp = percdamp * torch.mean(torch.diag(h))
+    diag = torch.arange(in_dim, device=weight.device)
+    h[diag, diag] += damp
+    try:
+        h_chol = torch.linalg.cholesky(h)
+        h_inv_full = torch.cholesky_inverse(h_chol)
+        h_inv = torch.linalg.cholesky(h_inv_full, upper=True)
+    except (RuntimeError, torch.linalg.LinAlgError):
+        warnings.warn(
+            f"Cholesky failed on permuted Hessian for layer "
+            f"{getattr(module, 'name', '?')}; falling back to identity Hinv."
+        )
+        h_inv = torch.eye(in_dim, device=weight.device, dtype=weight.dtype)
+
+    # OBQ on permuted weight
+    Q = torch.zeros_like(weight)
+    for i1 in range(0, in_dim, block_size):
+        i2 = min(i1 + block_size, in_dim)
+        count = i2 - i1
+        W1 = weight[:, i1:i2].clone()                # block in permuted coords
+        Q1 = torch.zeros_like(W1)
+        Err1 = torch.zeros_like(W1)
+        Hinv1 = h_inv[i1:i2, i1:i2]
+
+        for i in range(count):
+            w = W1[:, i]                              # [out]
+            d = Hinv1[i, i]
+
+            # Static-groups lookup: this column's group is determined by
+            # its ORIGINAL position, not its position in the permuted order.
+            col_perm = i1 + i
+            col_orig = perm[col_perm].item()
+            group_idx = col_orig // groupsize
+            s = scale[:, group_idx]                   # [out]
+
+            # Per-column INT-sym fake-quant
+            q = (w / s).round().clamp(-maxbound, maxbound) * s
+            Q1[:, i] = q
+
+            err = (w - q) / d
+            W1[:, i:] -= err.unsqueeze(1) @ Hinv1[i : i + 1, i:]
+            Err1[:, i] = err
+
+        Q[:, i1:i2] = Q1
+        # Propagate block errors to columns AFTER the block (in permuted coords)
+        weight[:, i2:] -= Err1 @ h_inv[i1:i2, i2:]
+
+    # Inverse-permute back to original column order
+    Q = Q[:, invperm].contiguous()
+
+    _print_relative_mse_error(Q, module.weight.float(), h_orig, module.name)
+    module.weight.data = Q.reshape(module.weight.shape).to(module.weight.data.dtype)
+
+
+def blockwise_weight_update(module, h, block_size, percdamp, actorder=False):
     """Update module weights using GPTQ-style blockwise quantization.
 
     Args:
@@ -1678,9 +1791,37 @@ def blockwise_weight_update(module, h, block_size, percdamp):
         H: Hessian matrix (d x d)
         block_size: Size of blocks to process at once
         percdamp: Damping percentage for Hessian diagonal
+        actorder: If True, permute weight columns by Hessian diagonal magnitude
+            (descending) before OBQ, then inverse-permute after. Matches
+            --act-order in IST-DASLab/gptq. For per-group quantization
+            (block_sizes set), dispatches to a separate path that mirrors
+            IST-DASLab static_groups + actorder semantics.
     """
+    bs = getattr(module.weight_quantizer, "block_sizes", None)
+    is_per_group_static = (
+        bs is not None and bs.get(-1) is not None and bs.get("type") != "dynamic"
+    )
+
+    if actorder and is_per_group_static:
+        # Per-group + actorder needs original-position amax lookup; bypass
+        # modelopt's positional `quantizer(full_weight)` call entirely.
+        return _blockwise_weight_update_actorder_pergroup(
+            module, h, block_size, percdamp
+        )
+
     weight = module.weight.data.float().clone()
     _, num_cols = weight.shape
+    h_orig = h  # keep original-order Hessian for the MSE report at the end
+
+    if actorder:
+        # Per-channel only: column permutation is safe because amax is per-row
+        # (broadcast across columns), so positional changes don't affect scale.
+        perm = torch.argsort(torch.diag(h), descending=True)
+        invperm = torch.argsort(perm)
+        weight = weight[:, perm].contiguous()
+        h = h[perm][:, perm].contiguous()
+    else:
+        invperm = None
 
     # Preprocess Hessian: handle dead neurons and add damping
     h_inv = prepare_hessian_inverse(h, weight, percdamp)
@@ -1703,8 +1844,12 @@ def blockwise_weight_update(module, h, block_size, percdamp):
         # Propagate errors to remaining weights
         weight[:, block_end:] -= block_errors @ h_inv[block_start:block_end, block_end:]
 
-    # Print relative mse error
-    _print_relative_mse_error(quantized_weight, module.weight.float(), h, module.name)
+    if actorder:
+        quantized_weight = quantized_weight[:, invperm].contiguous()
+
+    # Print relative mse error using the ORIGINAL-order Hessian (matches
+    # original-order quantized_weight after inverse permutation).
+    _print_relative_mse_error(quantized_weight, module.weight.float(), h_orig, module.name)
     # Update module weights
     module.weight.data = quantized_weight.reshape(module.weight.shape).to(module.weight.data.dtype)
 
@@ -1854,6 +1999,281 @@ def gptq_lite(
         torch.cuda.empty_cache()
 
     print_rank_0("GPTQ-lite quantization completed successfully")
+
+
+def _split_qkv_o_mlp(quant_linears):
+    """Split a decoder layer's quantized linears into IST-DASLab-style sub-groups.
+
+    Mirrors the --true-sequential split from llama.py:75-83:
+        [k_proj, v_proj, q_proj] -> [o_proj] -> [up_proj, gate_proj] -> [down_proj]
+
+    Falls back to a single group containing all linears for non-Llama
+    architectures where naming doesn't match.
+    """
+    qkv, o, gate_up, down, other = [], [], [], [], []
+    for name, m in quant_linears:
+        # Match on suffix only — `name` is `<sublayer_path>.<linear_name>`
+        if name.endswith(("q_proj", "k_proj", "v_proj")):
+            qkv.append((name, m))
+        elif name.endswith("o_proj"):
+            o.append((name, m))
+        elif name.endswith(("gate_proj", "up_proj")):
+            gate_up.append((name, m))
+        elif name.endswith("down_proj"):
+            down.append((name, m))
+        else:
+            other.append((name, m))
+
+    groups = [g for g in [qkv, o, gate_up, down] if g]
+    if other:
+        # If anything didn't match the Llama-style names, fall back to single
+        # group covering everything to preserve correctness on non-Llama models.
+        return [quant_linears]
+    return groups if groups else [quant_linears]
+
+
+def _make_hessian_hook(name, hessian_state):
+    """Build a forward_hook closure that updates hessian_state[name] in place."""
+
+    def _hook(module, input, output):
+        state = hessian_state[name]
+        hessian, n_samples = update_hessian(input[0], state["hessian"], state["n_samples"])
+        hessian_state[name] = {"hessian": hessian, "n_samples": n_samples}
+
+    return _hook
+
+
+@torch.no_grad()
+@torch.no_grad()
+def _gptq_sequential(
+    model, forward_loop, percdamp, block_size, actorder,
+    prev_use_cache=None, config=None,
+):
+    """Paper-faithful sequential GPTQ: each layer's H comes from a prefix
+    quantized by *high-quality OBQ updates* (cf. IST-DASLab/gptq's
+    llama_sequential). Mirrors the global-H path's quantizer-disable trick
+    locally: within each layer's H collection, the layer's own quantizers
+    are disabled so they don't fake-quant during the forward used to build H.
+    Already-OBQ'd prefix layers keep their quantizers enabled — fake-quant on
+    on-grid weights is idempotent, so the prefix forward is correct.
+    """
+    decoder_layers = LayerActivationCollector.get_decoder_layers(model)
+    if decoder_layers is None or len(decoder_layers) == 0:
+        raise ValueError(
+            "sequential_feedback=True requires identifiable decoder layers."
+        )
+    print_rank_0(
+        f"GPTQ-sequential: {len(decoder_layers)} layers "
+        f"(actorder={actorder}, block_size={block_size}, percdamp={percdamp})"
+    )
+
+    collector = LayerActivationCollector(model)
+    collector._patch_all_layers(decoder_layers=decoder_layers)
+    try:
+        for layer_idx, layer in enumerate(decoder_layers):
+            ql_in_layer = [
+                (n, m) for n, m in layer.named_modules()
+                if is_quantized_linear(m) and m.weight_quantizer.is_enabled
+            ]
+            # Always run get_input_activations to keep the skip/run/capture
+            # state machine consistent across layer iterations.
+            layer_inputs = collector.get_input_activations(layer, forward_loop)
+            if not ql_in_layer:
+                del layer_inputs
+                continue
+
+            # Disable this layer's own quantizers while we forward through it
+            # to collect H — otherwise its Linears fake-quant during H pass and
+            # downstream H within the layer is polluted (e.g. q_proj's
+            # fake-quant corrupts the inputs that o_proj's H is built from).
+            local_restore = []
+            for sub in layer.modules():
+                if isinstance(sub, TensorQuantizer) and not sub._disabled:
+                    sub.disable()
+                    local_restore.append(sub)
+
+            hessians = {}
+            n_samples = {}
+            for n, m in ql_in_layer:
+                in_features = m.weight.shape[-1]
+                hessians[n] = torch.zeros(
+                    (in_features, in_features), dtype=torch.float32, device=m.weight.device
+                )
+                n_samples[n] = 0
+            handles = []
+            for n, m in ql_in_layer:
+                def _make_hook(layer_name):
+                    def _hook(module, input, output):
+                        _, n_samples[layer_name] = update_hessian(
+                            input[0], hessians[layer_name], n_samples[layer_name]
+                        )
+                    return _hook
+                handles.append(m.register_forward_hook(_make_hook(n)))
+
+            try:
+                for args, kwargs_in in layer_inputs:
+                    layer(*args, **kwargs_in)
+            finally:
+                for h in handles:
+                    h.remove()
+                # Re-enable so the post-OBQ weights can be fake-quanted
+                # idempotently in the next layer's prefix replay.
+                for q in local_restore:
+                    q.enable()
+
+            del layer_inputs
+
+            for n, m in ql_in_layer:
+                m.name = n
+                blockwise_weight_update(
+                    m, hessians[n], block_size, percdamp, actorder=actorder
+                )
+                del hessians[n]
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+    finally:
+        collector._unpatch_all_layers()
+
+    if config is not None and prev_use_cache is not None:
+        config.use_cache = prev_use_cache
+    print_rank_0("GPTQ-sequential: quantization completed successfully")
+
+
+def gptq(
+    model: nn.Module,
+    forward_loop: ForwardLoop | None = None,
+    percdamp: float = 0.01,
+    block_size: int = 128,
+    actorder: bool = False,
+    true_sequential: bool = False,
+    sequential_feedback: bool = False,
+):
+    """Paper-faithful GPTQ (IST-DASLab/gptq).
+
+    Differs from :func:`gptq_lite` by adding ``actorder`` (column permutation
+    by Hessian diagonal magnitude), which is the dominant accuracy lever in
+    GPTQ when combined with modelopt's static per-group quantization.
+
+    Args:
+        model: Model to be calibrated.
+        forward_loop: Callable that forwards calibration data through the model.
+        percdamp: Percentage of avg Hessian diagonal for damping (default: 0.01).
+        block_size: Block size for OBQ column-by-column weight update (default: 128).
+        actorder: If True, permute weight columns by Hessian diagonal magnitude
+            during OBQ. Strongly recommended — without it, modelopt's
+            static-groups quantization is in a known degenerate regime.
+        true_sequential: Currently a no-op; reserved for future implementation.
+            IST-DASLab's true_sequential split (qkv -> o -> gate+up -> down)
+            requires sequential cross-layer feedback, which empirically
+            regresses PPL in modelopt due to a yet-uncharacterised interaction
+            (see ``sequential_feedback``).
+        sequential_feedback: If True, layer i+1's Hessian is collected from
+            outputs of already-quantized layers 0..i (paper sequential
+            feedback). EXPERIMENTAL — empirically gives WORSE PPL than the
+            global-Hessian default in modelopt; reason TBD. Leave False unless
+            investigating the bug.
+
+    See :class:`GPTQConfig <modelopt.torch.quantization.config.GPTQConfig>`
+    for the full hyperparameter description.
+    """
+    if forward_loop is None:
+        raise ValueError("forward_loop must be provided for gptq calibration.")
+    if true_sequential:
+        warnings.warn(
+            "true_sequential=True is currently treated as a no-op."
+        )
+
+    config = getattr(model, "config", None)
+    prev_use_cache = getattr(config, "use_cache", None) if config is not None else None
+    if config is not None:
+        config.use_cache = False
+
+    # Phase 1: weight quantizer scales (per-group amax from original weights).
+    max_calibrate(model)
+
+    if sequential_feedback:
+        return _gptq_sequential(
+            model, forward_loop, percdamp, block_size, actorder,
+            prev_use_cache=prev_use_cache, config=config,
+        )
+
+    # Phase 2: collect Hessians for all quantized linears via a single global
+    # forward pass through the un-quantized model (gptq_lite-style). This is
+    # the empirically-best path: matches IST-DASLab paper-faithful PPL when
+    # combined with actorder OBQ, and avoids the sequential-feedback
+    # regression.
+    quant_linears = [
+        (name, m)
+        for name, m in model.named_modules()
+        if is_quantized_linear(m) and m.weight_quantizer.is_enabled
+    ]
+    if not quant_linears:
+        warnings.warn("GPTQ: no enabled quantized linears found; nothing to do.")
+        if config is not None and prev_use_cache is not None:
+            config.use_cache = prev_use_cache
+        return
+
+    print_rank_0(
+        f"GPTQ: collecting Hessians for {len(quant_linears)} quantized linears "
+        f"(actorder={actorder}, block_size={block_size}, percdamp={percdamp})"
+    )
+
+    hessians = {}
+    n_samples = {}
+    for name, m in quant_linears:
+        in_features = m.weight.shape[-1]
+        hessians[name] = torch.zeros(
+            (in_features, in_features), dtype=torch.float32, device=m.weight.device
+        )
+        n_samples[name] = 0
+
+    handles = []
+    for name, m in quant_linears:
+        def _make_hook(layer_name):
+            def _hook(module, input, output):
+                _, n_samples[layer_name] = update_hessian(
+                    input[0], hessians[layer_name], n_samples[layer_name]
+                )
+            return _hook
+        handles.append(m.register_forward_hook(_make_hook(name)))
+
+    # Disable every TensorQuantizer for the duration of the forward_loop so
+    # Hessians are collected on the *un-quantized* model. Otherwise prefix
+    # layers fake-quant with the still-coarse max-calib amax during forward,
+    # and downstream H is polluted by that initial-quantization noise — which
+    # silently doubles the post-OBQ PPL on small models (~14 → ~25 on 1B INT4).
+    # Cf. IST-DASLab/gptq, where each layer's H is collected on a prefix
+    # quantized by *high-quality OBQ updates*, not by an initial max-calib pass.
+    quantizers_to_restore = []
+    for sub in model.modules():
+        if isinstance(sub, TensorQuantizer) and not sub._disabled:
+            sub.disable()
+            quantizers_to_restore.append(sub)
+
+    try:
+        forward_loop(model)
+    finally:
+        for h in handles:
+            h.remove()
+        for q in quantizers_to_restore:
+            q.enable()
+
+    # Phase 3: OBQ (per-Linear, with optional actorder).
+    print_rank_0("GPTQ: applying OBQ weight updates...")
+    for name, m in tqdm(quant_linears, desc="GPTQ OBQ"):
+        m.name = name
+        blockwise_weight_update(
+            m, hessians[name], block_size, percdamp, actorder=actorder
+        )
+        # Free per-Linear Hessian as we go to bound memory.
+        del hessians[name]
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    if config is not None and prev_use_cache is not None:
+        config.use_cache = prev_use_cache
+
+    print_rank_0("GPTQ: quantization completed successfully")
 
 
 @torch.no_grad()

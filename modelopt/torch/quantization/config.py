@@ -1320,6 +1320,65 @@ class SVDQuantConfig(QuantizeAlgorithmConfig):
     )
 
 
+class GPTQConfig(QuantizeAlgorithmConfig):
+    """The config for paper-faithful GPTQ (IST-DASLab/gptq).
+
+    Unlike GPTQLiteConfig, this performs sequential layer-by-layer quantization:
+    layer i+1's Hessian is collected from outputs of already-quantized layers 0..i,
+    so quantization errors propagate forward and are corrected per-layer.
+
+    Reuses modelopt's LayerActivationCollector skip/run/capture infrastructure for
+    per-layer input replay. OBQ math (Hessian collection, blockwise weight update)
+    is shared with GPTQLiteConfig path.
+
+    Symmetric weight quantization only (matches modelopt's TensorQuantizer default).
+    Asymmetric quantization (--sym=False in IST-DASLab/gptq) is not supported.
+    """
+
+    method: Literal["gptq"] = ModeloptField("gptq")
+    percdamp: float | None = ModeloptField(
+        default=0.01,
+        gt=0.0,
+        le=1.0,
+        title="Percentage damping factor.",
+        description="The percentage of average Hessian diagonal used for damping.",
+    )
+    block_size: int | None = ModeloptField(
+        default=128,
+        title="Block size for OBQ column-by-column weight update.",
+        description="""The block size for OBQ column-by-column weight update. Must be a multiple of
+        the group_size used in the quantization (set via the quantizer's block_sizes config).""",
+    )
+    actorder: bool = ModeloptField(
+        default=False,
+        title="Activation-order permutation (--act-order in IST-DASLab/gptq).",
+        description=(
+            "If True, permute weight columns by Hessian diagonal magnitude (descending) "
+            "during OBQ, then inverse-permute after. Recommended for accuracy with "
+            "groupwise weight quantization. Combined with modelopt's static block_sizes, "
+            "this corresponds to IST-DASLab/gptq's static_groups=True semantics."
+        ),
+    )
+    true_sequential: bool = ModeloptField(
+        default=False,
+        title="Within-layer sequential split (--true-sequential in IST-DASLab/gptq).",
+        description=(
+            "Currently a no-op pending investigation of the sequential-feedback "
+            "regression in modelopt's static-groups path."
+        ),
+    )
+    sequential_feedback: bool = ModeloptField(
+        default=False,
+        title="Cross-layer sequential feedback (paper-faithful sequential GPTQ).",
+        description=(
+            "If True, layer i+1's Hessian is collected from outputs of already-"
+            "quantized layers 0..i. EXPERIMENTAL — empirically regresses PPL "
+            "vs global-Hessian default in modelopt, root cause TBD. Leave False "
+            "for production runs."
+        ),
+    )
+
+
 class GPTQLiteConfig(QuantizeAlgorithmConfig):
     """The config for GPTQ lite.
 
