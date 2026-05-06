@@ -22,6 +22,7 @@ from . import mode, plugins, utils
 from .compress import *
 from .config import *
 from .conversion import *
+from .mix_algo import *
 from .model_quant import *
 from .nn.modules.quant_module import QuantModuleRegistry
 from .utils import update_quant_cfg_with_kv_cache_quant
